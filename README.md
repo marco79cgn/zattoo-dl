@@ -1,70 +1,99 @@
 # zattoo-dl
-A tool which lists all Zattoo recordings and downloads selected items.
+
+A tool for browsing and downloading personal Zattoo recordings, with a command-line interface (CLI) and an optional browser-based Python GUI.
+
+### Option A: Browser GUI
+
+<img src="https://github.com/user-attachments/assets/858d0c9d-535f-4242-942e-1a85b72568ab" width="850" alt="Zattoo-DL Python GUI"/>
+
+The GUI provides a visual recording library with thumbnails, channel logos, title and episode filtering, pagination, and a download queue with progress, speed and estimated remaining time. Recordings can be downloaded locally or opened using Downie, MeTube or VLC, where configured.
+
+### Requirements
+
+- Python 3 (standard library only; no additional Python packages required)
+- `streamlink` and `ffmpeg` for local single-audio downloads
+- `yt-dlp` and `ffmpeg` for multiple audio tracks and optional embedded subtitles
+- A web browser and a Zattoo account
+
+On macOS, using Homebrew:
+
+```sh
+brew install python streamlink ffmpeg yt-dlp
+```
+
+### Start the GUI
+
+```sh
+git clone https://github.com/marco79cgn/zattoo-dl.git
+cd zattoo-dl
+python3 zattoo-gui.py
+```
+
+Keep the frontend directory supplied with the repository alongside the Python script. The application opens in your browser automatically. Sign in with your Zattoo account. Press Ctrl+C in the terminal to stop the server.
+
+Optional arguments:
+
+| Argument | Description |
+|---|---|
+| `--port 8080` | Use a custom HTTP port |
+| `--no-browser` | Do not open the browser automatically |
+| `-o /path/to/recordings` | Set the download directory (a saved GUI override takes precedence) |
+| `--bind 0.0.0.0` | Listen on all network interfaces; use only on trusted networks or behind a secured reverse proxy |
+
+The GUI shares the cookie file and default `output/` directory with the CLI. Local downloads use DASH, with four parallel segment downloads in Streamlink or eight concurrent fragments in yt-dlp. Audio and video are remuxed into MP4 without re-encoding.
+
+## Option B: Command-line interface (CLI)
 
 <img src="https://github.com/user-attachments/assets/2b21c5ac-26a3-45ba-953f-07905565851a" width="850"/>
 
-## Docker
-A docker container can be built in three easy steps: 
+### Docker
 
-1. Checkout: 
-```
+Clone the repository and build the image:
+
+```sh
 git clone https://github.com/marco79cgn/zattoo-dl.git
-```
-2. Build Docker image: 
-```
 cd zattoo-dl
 docker build -t zattoo-dl .
 ```
-3. Download content: 
+
+Run the container:
+
+```sh
+docker run --rm -it -v "$(pwd)":/data zattoo-dl -u 'username' -p 'password'
 ```
-docker run --rm -it -v $(pwd)/:/data zattoo-dl -u 'username' -p 'password'
-```
-In this example the current directory will be used `$(pwd)` where the command was executed. The downloads will be placed there as well. Be aware that `$(pwd)` is only availably on Linux/macOS. On Windows, always use the full qualified path with backslashes. Always make sure that these directories exist on the host and always mount them to `/data` inside the container: 
 
-|   platform  |        	path       		| 	 description      |
-|-------------|-------------------------|---------------------|
-| Linux/macOS | `$(pwd):/data` 	   			| current directory (where the docker command is executed) |
-| Linux/macOS | `/Users/marco/zattoo:/data`   | full path with `/` (slashes) |
-| Windows     | `C:\Users\marco\zattoo:/data` | full path with drive letter and `\` (backslashes) |
+Mount an existing host directory at `/data` inside the container. On Windows, specify an absolute path instead of `$(pwd)`.
 
-### CLI Parameters
+| Platform | Volume mapping |
+|---|---|
+| Linux/macOS | `$(pwd):/data` |
+| Linux/macOS | `/Users/marco/zattoo:/data` |
+| Windows | `C:\Users\marco\zattoo:/data` |
 
-This script supports the following parameters:
+### CLI parameters
 
-| Parameter | Short | Description | Example | Default / Required |
-|-----------|-------|-------------|---------|------------------|
-| `--username` | `-u` | Your Zattoo username | `-u "user@example.com"` | **Required** |
-| `--password` | `-p` | Your Zattoo password | `-p "mypassword"` | **Required** |
-| `--filter` | `-f` | Search by title or episode (case-insensitive) | `-f "Tagesschau"` | Empty = no filtering |
-| `--bilingual` | `-b` | Enable download with multiple audio streams | `-b` | disabled by default |
-| `--external-dl` | `-e` | Forward Download to Metube (external tool) | `-e "192.168.178.14:8086"` | Empty = internal download via `ffmpeg`/`yt-dlp` |
-| `--limit-results` | `-l` | Number of recordings to display. Negative = last n recordings | `-l 10` or `-l -10` | default: show all recordings |
-| `--output-dir` | `-o` | Directory for downloaded files (also reads `ZATTOO_DL_OUTPUT_DIR` env var) | `-o /Volumes/media/zattoo` | default: `./output` |
+| Parameter | Short | Description | Example | Default / required |
+|---|---|---|---|---|
+| `--username` | `-u` | Zattoo username | `-u "user@example.com"` | Required |
+| `--password` | `-p` | Zattoo password | `-p "mypassword"` | Required |
+| `--filter` | `-f` | Case-insensitive title or episode filter | `-f "Tagesschau"` | No filter |
+| `--bilingual` | `-b` | Download multiple audio streams | `-b` | Disabled |
+| `--external-dl` | `-e` | Forward downloads to MeTube | `-e "192.168.178.14:8086"` | Local download |
+| `--limit-results` | `-l` | Limit results; negative values select the last n recordings | `-l 10` or `-l -10` | All recordings |
+| `--output-dir` | `-o` | Download directory; also supports `ZATTOO_DL_OUTPUT_DIR` | `-o /Volumes/media/zattoo` | `./output` |
 
-### Notes on Required Parameters
+The default local CLI download uses FFmpeg for one video and one audio stream. The bilingual mode uses yt-dlp to download separate streams and multiplex them, including optional subtitles. Limit concurrent MeTube jobs to the number of simultaneous streams permitted by your Zattoo subscription.
 
-- **Username (`-u`)** and **Password (`-p`)** are always required
-- all other parameters are optional
-- `ffmpeg` is used by default and is the fastest option since it downloads all at once (one video and one audio stream)
-- for multiple audio languages (`--bilingual`) and embedded optional subtitles, `yt-dlp` will be used instead because `ffmpeg` can't handle embedded subtitles in `WebVTT` format
-- `yt-dlp` takes more time and leads to more i/o since every single audio, video and subtitle stream will be downloaded one after another (and multiplexed at the end)
-- when using `metube` as external yt-dlp downloader, make sure that it doesn't start too many downloads in parallel (because your Zattoo subscription only offers 1-4 streams at the same time)
+### Optional: pre-built GitHub Docker image
 
-## Optional: use Github Docker image
-
-Instead of building the docker image yourself, you can use the existing one from this Github Repository: `ghcr.io/marco79cgn/zattoo-dl`. 
-
-No need to install or build anything in this case. Just run: 
-```
+```sh
 docker run --rm -it -v "$(pwd)":/data ghcr.io/marco79cgn/zattoo-dl -u 'username' -p 'password'
 ```
 
-## Optional: run script natively (macOS & Linux)
+### Optional: native CLI (macOS & Linux)
 
-Docker is the recommended and easiest way. But it's also possible to run the script natively. The following tools have to be installed:
+Install `curl`, `ffmpeg`, `yt-dlp`, `jq` and GNU command-line tools (echo, grep, awk and sed). Run the shell script from the repository directory:
 
-- `curl` for http/api requests
-- `ffmpeg`
-- `yt-dlp` (includes ffmpeg)
-- `jq` as JSON command line parser
-- `gnu-tools` (echo, grep, awk, sed)
+```sh
+bash zattoo-dl.sh -u 'username' -p 'password'
+```
