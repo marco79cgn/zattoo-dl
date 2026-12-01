@@ -9,6 +9,7 @@ DOMAIN="zattoo.com"
 command -v ffmpeg >/dev/null 2>&1 || { echo "❌ ffmpeg ist nicht installiert"; exit 1; }
 command -v yt-dlp >/dev/null 2>&1 || { echo "❌ yt-dlp ist nicht installiert"; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "❌ jq ist nicht installiert"; exit 1; }
+command -v streamlink >/dev/null 2>&1 || { echo "❌ streamlink ist nicht installiert"; exit 1; }
 
 # Init parameters
 USERNAME=""
@@ -17,7 +18,6 @@ SEARCH_STRING=""
 BILINGUAL=0
 EXTERNAL_DL=""
 LIMIT_RESULTS=0
-OUTPUT_DIR="${ZATTOO_DL_OUTPUT_DIR:-$WORKDIR/output}"
 
 # Parse command-line arguments
 while [[ "$#" -gt 0 ]]; do
@@ -28,7 +28,6 @@ while [[ "$#" -gt 0 ]]; do
         -b|--bilingual) BILINGUAL=1 ;;
         -e|--external-dl) EXTERNAL_DL="$2"; shift ;;
         -l|--limit-results) LIMIT_RESULTS="$2"; shift ;;
-        -o|--output-dir) OUTPUT_DIR="$2"; shift ;;
         *) echo "Unknown parameter: $1"; exit 1 ;;
     esac
     shift
@@ -156,9 +155,20 @@ download_with_spinner() {
         }")
       metubeStatus=$(echo $metubeResponse | jq -r '.status')
     elif (( BILINGUAL )); then
-      yt-dlp --quiet --progress --no-warnings --audio-multistreams -f "bv+mergeall[vcodec=none]" --sub-langs "en.*,de.*,fr.*,es.*" --embed-subs --merge-output-format mp4 ${URL} -o "$FILENAME"
+      yt-dlp --quiet --progress --no-warnings \
+        -N 8 \
+        --audio-multistreams \
+        -f "bv+mergeall[vcodec=none]" \
+        --sub-langs "en.*,de.*,fr.*,es.*" \
+        --embed-subs \
+        --merge-output-format mp4 \
+        "$URL" -o "$FILENAME"
     else
-      ffmpeg -y -i ${URL} -map 0:v:0 -map 0:a:0 -c copy -stats -loglevel fatal "$FILENAME"
+      streamlink -O -l warning \
+        --stream-segment-threads 4 \
+        --stream-segment-attempts 5 \
+        "$URL" best | \
+        ffmpeg -y -i - -c copy -movflags +faststart -stats -loglevel error "$FILENAME"
     fi
     
     EXIT_CODE=$?
@@ -323,7 +333,7 @@ main() {
 
   echo
 
-  mkdir -p "$OUTPUT_DIR"
+  mkdir -p "$WORKDIR/output"
   i=1
   TOTAL=${#SELECTED_NUMS[@]}
   for NUM in "${SELECTED_NUMS[@]}"; do
@@ -342,7 +352,7 @@ main() {
       SAFE_TITLE=$(echo "$TITLE" | sed 's/[\/:*?"<>|\\]/ /g')
       SAFE_EPISODE=$(echo "$EPISODE" | sed 's/[\/:*?"<>|\\]/ /g')
 
-      BASE_FILENAME="$OUTPUT_DIR/${DATE_FORMATTED} ${SAFE_TITLE}"
+      BASE_FILENAME="$WORKDIR/output/${DATE_FORMATTED} ${SAFE_TITLE}"
       if [[ -n "$SAFE_EPISODE" && "$EPISODE" != "*" ]]; then
         BASE_FILENAME="${BASE_FILENAME} - ${SAFE_EPISODE}"
       fi
@@ -363,11 +373,10 @@ main() {
 
       STREAM_URL="https://$DOMAIN/zapi/watch/recording/$MATCH"
       STREAM_JSON=$(curl -s -X POST "$STREAM_URL" \
-        -d "with_schedule=false&stream_type=hls7_fairplay&https_watch_urls=true&sdh_subtitles=true" \
+        -d "with_schedule=false&stream_type=dash&https_watch_urls=true&sdh_subtitles=true&max_drm_lvl=3&max_hdcp_type=Unprotected" \
         "${HEADERS[@]}" -b "$COOKIE_FILE")
 
       URL=$(echo "$STREAM_JSON" | jq -r '.stream.url')
-      URL_CLEAN=$(echo "$URL" | sed 's/enc//g' | sed -E 's#(/m)[^/]*\.m3u8#\1.m3u8#')
       
       FILENAME_PLAIN=$(basename "$FILENAME")
       FILENAME_PLAIN="${FILENAME_PLAIN%.*}"
@@ -376,7 +385,7 @@ main() {
       else 
         echo "🎬 Download $i von $TOTAL startet gleich: $NUM | $TITLE ..."
       fi
-      download_with_spinner "$URL_CLEAN" "$FILENAME"
+      download_with_spinner "$URL" "$FILENAME"
       ((i++))
   done
 
