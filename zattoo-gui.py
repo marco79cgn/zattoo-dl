@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -175,16 +176,6 @@ def _iso_to_epoch(iso: str) -> int:
         return 0
 
 
-def _clean_stream_url(url: str) -> str:
-    """Repliziert exakt das Bash-`sed`-Cleanup aus zattoo-dl.sh:368.
-
-    sed 's/enc//g' | sed -E 's#(/m)[^/]*\\.m3u8#\\1.m3u8#'
-    """
-    url_clean = url.replace("enc", "")
-    url_clean = re.sub(r"(/m)[^/]*\.m3u8", r"\1.m3u8", url_clean)
-    return url_clean
-
-
 def _safe_filename(text: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', " ", text).strip()
 
@@ -292,271 +283,6 @@ def _pick_folder_dialog(initial_dir: Path | None = None) -> tuple[str | None, st
     return None, f"Plattform {plat} wird vom Folder-Picker nicht unterstützt"
 
 
-# --- HLS-VOD-Preprocessing (für VLC-Start am Anfang) ----------------------
-# Zattoos HLS-Playlists kommen ohne #EXT-X-ENDLIST, damit DVR/Live-Streaming
-# möglich ist. VLC interpretiert das als Live und springt ans Ende. Wir holen
-# die Playlist server-seitig, schreiben sie um (VOD + ENDLIST + absolute
-# Segment-URLs) und legen sie als lokale Datei ab. VLC liest die Datei,
-# erkennt VOD und startet vom Anfang. Segmente werden weiterhin direkt vom
-# Zattoo-CDN geladen — kein Datendurchsatz durch unseren Server.
-
-
-def _fetch_hls_text(client: "ZattooClient", url: str) -> str:
-    req = urllib.request.Request(
-        url, headers={"User-Agent": ZATTOO_HEADERS["User-Agent"]}
-    )
-    with client.opener.open(req, timeout=15) as resp:
-        return resp.read().decode("utf-8", errors="replace")
-
-
-def _pick_best_variant(master_content: str, base_url: str) -> str | None:
-    """Wählt aus einer Master-Playlist die Variant-URL mit höchster BANDWIDTH."""
-    best_bw = -1
-    best_url: str | None = None
-    pending_bw: int | None = None
-    for raw in master_content.splitlines():
-        line = raw.strip()
-        if line.startswith("#EXT-X-STREAM-INF"):
-            m = re.search(r"BANDWIDTH=(\d+)", line)
-            pending_bw = int(m.group(1)) if m else 0
-            continue
-        if pending_bw is not None and line and not line.startswith("#"):
-            if pending_bw > best_bw:
-                best_bw = pending_bw
-                best_url = urllib.parse.urljoin(base_url, line)
-            pending_bw = None
-    return best_url
-
-
-_URI_ATTR_RE = re.compile(r'(URI=")([^"]*)(")')
-
-
-def _absolutize_uri_attrs(tag_line: str, base_url: str) -> str:
-    """In HLS-Tags wie #EXT-X-MAP, #EXT-X-KEY, #EXT-X-MEDIA: URI="..." absolut machen."""
-    def _repl(m: re.Match) -> str:
-        uri = m.group(2)
-        if uri.startswith(("http://", "https://")):
-            return m.group(0)
-        return f'{m.group(1)}{urllib.parse.urljoin(base_url, uri)}{m.group(3)}'
-    return _URI_ATTR_RE.sub(_repl, tag_line)
-
-
-def _rewrite_variant_for_vod(content: str, base_url: str) -> str:
-    """VOD-Type + ENDLIST sicherstellen, alle URLs absolut machen.
-
-    Die Datei wird lokal gespeichert und von VLC als File-URL geladen — wenn
-    nur Segment-URLs absolut wären und in HLS-Tags weiterhin relative URIs
-    stehen (#EXT-X-MAP für fMP4-Init, #EXT-X-KEY für Crypto-Keys), versucht
-    VLC sie relativ zum lokalen Dateipfad aufzulösen und scheitert.
-    """
-    has_endlist = any(
-        l.strip() == "#EXT-X-ENDLIST" for l in content.splitlines()
-    )
-
-    out: list[str] = []
-    inserted_vod = False
-    for raw in content.splitlines():
-        line = raw.rstrip("\r")
-        stripped = line.strip()
-
-        # bestehende PLAYLIST-TYPE-Zeilen rauswerfen — wir setzen unsere
-        if stripped.startswith("#EXT-X-PLAYLIST-TYPE:"):
-            continue
-
-        # Tags mit URI="..."-Attribut absolut machen (#EXT-X-MAP, #EXT-X-KEY, …)
-        if stripped.startswith("#") and 'URI="' in stripped:
-            out.append(_absolutize_uri_attrs(line, base_url))
-            continue
-
-        # Segment-URLs absolut machen
-        if stripped and not stripped.startswith("#"):
-            out.append(urllib.parse.urljoin(base_url, stripped))
-            continue
-
-        out.append(line)
-
-        # VOD direkt nach #EXTM3U einsetzen
-        if not inserted_vod and stripped == "#EXTM3U":
-            out.append("#EXT-X-PLAYLIST-TYPE:VOD")
-            inserted_vod = True
-
-    if not inserted_vod:
-        out.insert(0, "#EXT-X-PLAYLIST-TYPE:VOD")
-
-    if not has_endlist:
-        out.append("#EXT-X-ENDLIST")
-
-    return "\n".join(out) + "\n"
-
-
-def _collect_master_uris(master_content: str, base_url: str) -> list[tuple[str, str]]:
-    """Liefert (kind, absolute_url)-Tupel für alle referenzierten Sub-Playlists.
-    Wählt die beste Video-Variant (höchste BANDWIDTH) + ALLE Audio- und
-    Subtitle-Tracks (#EXT-X-MEDIA). I-Frame-Streams werden ignoriert."""
-    refs: list[tuple[str, str]] = []
-
-    # Audio- und Subtitle-Tracks aus #EXT-X-MEDIA-Zeilen
-    for raw in master_content.splitlines():
-        line = raw.strip()
-        if not line.startswith("#EXT-X-MEDIA:"):
-            continue
-        type_match = re.search(r"TYPE=(\w+)", line)
-        uri_match = re.search(r'URI="([^"]*)"', line)
-        if not (type_match and uri_match):
-            continue
-        kind = type_match.group(1).lower()
-        if kind not in ("audio", "subtitles"):
-            continue
-        abs_url = urllib.parse.urljoin(base_url, uri_match.group(1))
-        refs.append((kind, abs_url))
-
-    # Beste Video-Variant
-    best_video = _pick_best_variant(master_content, base_url)
-    if best_video:
-        refs.append(("video", best_video))
-
-    return refs
-
-
-def _rewrite_master_for_local(
-    master_content: str,
-    base_url: str,
-    local_map: dict[str, str],
-) -> str:
-    """Schreibt den Master so um, dass alle URIs auf lokale Dateien zeigen.
-    Dropped Varianten, die wir nicht heruntergeladen haben (z.B. niedrigere
-    Bitraten und I-Frame-Streams)."""
-    out: list[str] = []
-    pending_stream_inf: str | None = None
-
-    for raw in master_content.splitlines():
-        line = raw.rstrip("\r")
-        stripped = line.strip()
-
-        # I-Frame-Streams komplett rauswerfen — VLC braucht sie nicht
-        if stripped.startswith("#EXT-X-I-FRAME-STREAM-INF"):
-            continue
-
-        # #EXT-X-MEDIA: URI auf lokale Datei umbiegen oder Zeile droppen
-        if stripped.startswith("#EXT-X-MEDIA:"):
-            uri_match = re.search(r'URI="([^"]*)"', stripped)
-            if uri_match:
-                abs_url = urllib.parse.urljoin(base_url, uri_match.group(1))
-                if abs_url in local_map:
-                    out.append(re.sub(
-                        r'URI="[^"]*"',
-                        f'URI="{local_map[abs_url]}"',
-                        line, count=1,
-                    ))
-                # else: Track ohne lokale Datei → droppen
-            else:
-                # Keine URI im MEDIA-Tag (z.B. CLOSED-CAPTIONS) — beibehalten
-                out.append(line)
-            continue
-
-        # #EXT-X-STREAM-INF — buffern bis zur URI-Zeile
-        if stripped.startswith("#EXT-X-STREAM-INF"):
-            pending_stream_inf = line
-            continue
-
-        # URI-Zeile direkt nach STREAM-INF
-        if pending_stream_inf and stripped and not stripped.startswith("#"):
-            abs_url = urllib.parse.urljoin(base_url, stripped)
-            if abs_url in local_map:
-                out.append(pending_stream_inf)
-                out.append(local_map[abs_url])
-            # else: nicht in unserer Map → STREAM-INF + URI beide droppen
-            pending_stream_inf = None
-            continue
-
-        # Alle anderen Zeilen (#EXTM3U, #EXT-X-VERSION, etc.) durchreichen
-        out.append(line)
-
-    return "\n".join(out) + "\n"
-
-
-def _write_vod_debug_copy(content: str) -> None:
-    """Debug-Kopie unter festem Namen, damit man bei Fehlern leicht reinschauen kann."""
-    try:
-        (Path(tempfile.gettempdir()) / "zattoo-vlc-latest.m3u8").write_text(
-            content, encoding="utf-8"
-        )
-    except OSError:
-        pass
-
-
-def _prepare_vod_playlist(client: "ZattooClient", stream_url: str) -> Path | None:
-    """Holt die HLS-Playlist von Zattoo, schreibt sie auf VOD um, speichert
-    sie lokal. Bei einem Master-Playlist mit mehreren Tracks (Video + Audio +
-    Subtitles) werden alle Sub-Playlists einzeln heruntergeladen und in ein
-    Verzeichnis abgelegt — der zurückgegebene Master verweist relativ auf
-    die lokalen Dateien. So sieht VLC alle Audiospuren + Untertitel."""
-    try:
-        master = _fetch_hls_text(client, stream_url)
-    except Exception:  # noqa: BLE001
-        return None
-
-    tmpdir = Path(tempfile.gettempdir())
-
-    # Fall 1: direkte Variant-Playlist (kein Master) → eine einzelne Datei
-    if "#EXT-X-STREAM-INF" not in master:
-        rewritten = _rewrite_variant_for_vod(master, stream_url)
-        path = tmpdir / f"zattoo-{uuid.uuid4().hex[:8]}.m3u8"
-        try:
-            path.write_text(rewritten, encoding="utf-8")
-        except OSError:
-            return None
-        _write_vod_debug_copy(rewritten)
-        preview = "\n".join(rewritten.splitlines()[:8])
-        print(f"[vlc] vorbereitet (variant): {path}\n{preview}\n[…]",
-              file=sys.stderr, flush=True)
-        return path
-
-    # Fall 2: Master-Playlist → Verzeichnis mit master + allen Sub-Playlists
-    refs = _collect_master_uris(master, stream_url)
-    if not refs:
-        return None
-
-    work_dir = tmpdir / f"zattoo-{uuid.uuid4().hex[:8]}"
-    try:
-        work_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return None
-
-    local_map: dict[str, str] = {}
-    counter = {"video": 0, "audio": 0, "subtitles": 0}
-
-    for kind, abs_url in refs:
-        try:
-            content = _fetch_hls_text(client, abs_url)
-        except Exception:  # noqa: BLE001
-            continue
-        rewritten = _rewrite_variant_for_vod(content, abs_url)
-        local_name = f"{kind}-{counter[kind]}.m3u8"
-        counter[kind] += 1
-        try:
-            (work_dir / local_name).write_text(rewritten, encoding="utf-8")
-        except OSError:
-            continue
-        local_map[abs_url] = local_name
-
-    if not local_map:
-        return None
-
-    rewritten_master = _rewrite_master_for_local(master, stream_url, local_map)
-    master_path = work_dir / "master.m3u8"
-    try:
-        master_path.write_text(rewritten_master, encoding="utf-8")
-    except OSError:
-        return None
-
-    _write_vod_debug_copy(rewritten_master)
-    print(f"[vlc] vorbereitet (master): {master_path} "
-          f"({counter['video']} video, {counter['audio']} audio, "
-          f"{counter['subtitles']} subs)", file=sys.stderr, flush=True)
-    return master_path
-
-
 # --- Lokale Downloads via ffmpeg / yt-dlp ---------------------------------
 # Serieller Job-Worker: nur ein Download zur Zeit, der Rest wartet in der
 # Queue. Frontend pollt /api/download/<id>/progress und zeigt Bar/ETA an.
@@ -660,34 +386,33 @@ def _download_worker(client: "ZattooClient") -> None:
             job.finished_at = time.time()
 
 
-def _hls_total_seconds(client: "ZattooClient", stream_url: str) -> float:
-    """Summiert die EXTINF-Werte einer HLS-Variant und liefert die Gesamtdauer."""
-    try:
-        master = _fetch_hls_text(client, stream_url)
-    except Exception:  # noqa: BLE001
+def _iso_duration(value: str) -> float:
+    match = re.fullmatch(r"P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?", value)
+    if not match:
         return 0.0
+    d, h, m, sec = (float(v or 0) for v in match.groups())
+    return d * 86400 + h * 3600 + m * 60 + sec
 
-    if "#EXT-X-STREAM-INF" in master:
-        variant_url = _pick_best_variant(master, stream_url)
-        if not variant_url:
-            return 0.0
-        try:
-            content = _fetch_hls_text(client, variant_url)
-        except Exception:  # noqa: BLE001
-            return 0.0
-    else:
-        content = master
 
-    total = 0.0
-    for line in content.splitlines():
-        if line.startswith("#EXTINF:"):
-            m = re.match(r"#EXTINF:([\d.]+)", line)
-            if m:
-                try:
-                    total += float(m.group(1))
-                except ValueError:
-                    pass
-    return total
+def _dash_total_seconds(client: "ZattooClient", url: str) -> float:
+    """Dauer aus dem MPD; unbekannte Dauer bleibt 0."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": ZATTOO_HEADERS["User-Agent"]})
+        with client.opener.open(req, timeout=15) as resp:
+            root = ET.fromstring(resp.read())
+        duration = _iso_duration(root.get("mediaPresentationDuration", ""))
+        if duration:
+            return duration
+        periods = root.findall("{*}Period")
+        if periods and all(p.get("duration") for p in periods):
+            end = 0.0
+            for period in periods:
+                start = _iso_duration(period.get("start", "")) if period.get("start") else end
+                end = start + _iso_duration(period.get("duration", ""))
+            return end
+    except Exception:
+        pass
+    return 0.0
 
 
 def _format_speed(bytes_per_sec: float) -> str:
@@ -710,231 +435,205 @@ def _format_eta(seconds: float) -> str:
 
 
 def _safe_run_terminate(proc: subprocess.Popen) -> None:
+    """Beendet auch von Downloadern gestartete Kindprozesse (POSIX)."""
     try:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-    except Exception:  # noqa: BLE001
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
         pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def _progress_lines(job: DownloadJob, proc: subprocess.Popen):
+    """Liest Fortschritt ohne blockierende Abbruchpruefung."""
+    lines = queue.Queue()
+    def reader():
+        try:
+            for line in proc.stdout:
+                lines.put(line.strip())
+        finally:
+            lines.put(None)
+    threading.Thread(target=reader, daemon=True).start()
+    while not job.cancelled.is_set():
+        try:
+            line = lines.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        if line is None:
+            break
+        yield line
+
+
+def _wait_download(job, proc):
+    while proc.poll() is None and not job.cancelled.wait(0.2):
+        pass
+    return proc.poll()
 
 
 def _run_local_download(client: "ZattooClient", job: DownloadJob) -> None:
-    """Führt den eigentlichen Download über ffmpeg oder yt-dlp aus."""
     job.state = "running"
     job.started_at = time.time()
-
-    # Gesamtdauer einmal aus der HLS-Playlist berechnen — für Prozent-Anzeige
-    job.total_seconds = _hls_total_seconds(client, job.stream_url)
-
-    output_dir = _current_output_dir()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / f"{job.filename}.mp4"
-
-    if job.bilingual:
-        if not shutil.which("yt-dlp"):
-            job.state = "error"
-            job.error = "yt-dlp ist nicht installiert"
-            job.finished_at = time.time()
-            return
-        _run_yt_dlp(job, output_path)
-    else:
-        if not shutil.which("ffmpeg"):
-            job.state = "error"
-            job.error = "ffmpeg ist nicht installiert"
-            job.finished_at = time.time()
-            return
-        _run_ffmpeg(job, output_path)
+    try:
+        tools = ("yt-dlp", "ffmpeg") if job.bilingual else ("streamlink", "ffmpeg")
+        for tool in tools:
+            if not shutil.which(tool):
+                raise RuntimeError(f"{tool} ist nicht installiert")
+        # URL erst beim Start erneuern, da wartende Jobs ablaufen koennen.
+        job.stream_url = client.stream_url(job.recording_id)
+        job.total_seconds = _dash_total_seconds(client, job.stream_url)
+        output_dir = _current_output_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / f"{job.filename}.mp4"
+        if not job.cancelled.is_set():
+            (_run_yt_dlp if job.bilingual else _run_ffmpeg)(job, output_path)
+    except Exception as exc:
+        job.state = "error"
+        job.error = str(exc)
+    finally:
+        if job.cancelled.is_set():
+            job.state = "cancelled"
+        job.process = None
+        job.eta = ""
+        job.finished_at = time.time()
 
 
 def _run_ffmpeg(job: DownloadJob, output_path: Path) -> None:
-    """ffmpeg-Aufruf analog zu zattoo-dl.sh:159, Progress über `-progress pipe:1`."""
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", job.stream_url,
-        "-map", "0:v:0", "-map", "0:a:0",
-        "-c", "copy",
-        "-progress", "pipe:1",
-        "-loglevel", "error",
-        str(output_path),
-    ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-    except FileNotFoundError:
-        job.state = "error"
-        job.error = "ffmpeg konnte nicht gestartet werden"
-        job.finished_at = time.time()
-        return
-
-    job.process = proc
-
-    speed_x = 0.0  # zuletzt gesehener Speed-Multiplier (z.B. 7.83)
-
-    def _update_eta() -> None:
-        """ETA = (Restdauer des Videos) / Speed-Multiplier."""
-        if job.total_seconds <= 0:
-            return
-        remaining_playback = max(0.0, job.total_seconds - job.current_seconds)
-        if speed_x > 0:
-            job.eta = _format_eta(remaining_playback / speed_x)
-        else:
-            # Noch kein gültiger Speed-Wert — temporär die rohe Restdauer zeigen
-            job.eta = _format_eta(remaining_playback)
-
-    while True:
-        if job.cancelled.is_set():
-            _safe_run_terminate(proc)
-            job.state = "cancelled"
-            job.finished_at = time.time()
-            job.process = None
-            return
-
-        line = proc.stdout.readline() if proc.stdout else ""
-        if not line:
-            break
-        line = line.strip()
-        if "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        if key == "out_time_us":
+    sl = proc = None
+    speed_x = 0.0
+    with tempfile.TemporaryFile() as sl_err, tempfile.TemporaryFile() as ff_err:
+        try:
+            sl = subprocess.Popen([
+                "streamlink", "-O", "-l", "warning", "--stream-segment-threads", "4",
+                "--stream-segment-attempts", "5", job.stream_url, "best",
+            ], stdout=subprocess.PIPE, stderr=sl_err, start_new_session=True)
             try:
-                us = int(val)
-                job.current_seconds = us / 1_000_000
+                proc = subprocess.Popen([
+                    "ffmpeg", "-y", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0",
+                    "-c", "copy", "-movflags", "+faststart", "-progress", "pipe:1",
+                    "-nostats", "-loglevel", "error", str(output_path),
+                ], stdin=sl.stdout, stdout=subprocess.PIPE, stderr=ff_err,
+                    text=True, bufsize=1, start_new_session=True)
+            finally:
+                sl.stdout.close()
+            job.process = proc
+            for line in _progress_lines(job, proc):
+                key, _, val = line.partition("=")
+                if key == "out_time_us":
+                    try:
+                        job.current_seconds = max(0, int(val) / 1e6)
+                    except ValueError:
+                        continue
+                elif key == "speed":
+                    m = re.fullmatch(r"([\d.]+)x", val.strip())
+                    speed_x = float(m.group(1)) if m else 0.0
+                    job.speed = val.strip() if m else ""
                 if job.total_seconds > 0:
-                    job.percent = min(99.9, (job.current_seconds / job.total_seconds) * 100)
-                _update_eta()
-            except ValueError:
-                pass
-        elif key == "speed":
-            v = val.strip()
-            # ffmpeg liefert "5.2x" = Verarbeitung relativ zur Echtzeit.
-            # Bei -c copy ist das primär Netzwerk-/Disk-IO-bound, kein Encoding.
-            job.speed = "" if v in ("N/A", "") else v
-            m = re.match(r"([\d.]+)x", v)
-            speed_x = float(m.group(1)) if m else 0.0
-            _update_eta()
-        elif key == "progress" and val == "end":
-            break
-
-    rc = proc.wait()
-    job.process = None
-
-    if job.cancelled.is_set():
-        job.state = "cancelled"
-    elif rc == 0:
-        job.percent = 100.0
-        job.eta = ""
-        job.state = "done"
-    else:
-        err = ""
-        if proc.stderr:
-            try:
-                err = proc.stderr.read().strip()
-            except Exception:  # noqa: BLE001
-                pass
-        job.state = "error"
-        job.error = err or f"ffmpeg exit code {rc}"
-    job.finished_at = time.time()
+                    job.percent = min(99.9, 100 * job.current_seconds / job.total_seconds)
+                    if speed_x > 0:
+                        job.eta = _format_eta(max(0, job.total_seconds - job.current_seconds) / speed_x)
+            rc = _wait_download(job, proc)
+            if job.cancelled.is_set():
+                return
+            if rc != 0 and sl.poll() is None:
+                _safe_run_terminate(sl)
+            sl_rc = _wait_download(job, sl)
+            if job.cancelled.is_set():
+                return
+            if rc or sl_rc:
+                for f in (sl_err, ff_err):
+                    f.seek(0)
+                raise RuntimeError((sl_err.read() + b"\n" + ff_err.read()).decode(errors="replace").strip() or f"Streamlink: {sl_rc}; FFmpeg: {rc}")
+            job.percent = 100.0
+            job.state = "done"
+        finally:
+            for p in (sl, proc):
+                if p is not None and (p.poll() is None or job.cancelled.is_set()):
+                    _safe_run_terminate(p)
 
 
 def _run_yt_dlp(job: DownloadJob, output_path: Path) -> None:
-    """yt-dlp-Aufruf analog zu zattoo-dl.sh:157 mit bilingualem Audio + Subs."""
-    progress_template = (
-        "DLPROGRESS:%(progress.downloaded_bytes)s/"
-        "%(progress.total_bytes_estimate)s/"
-        "%(progress.speed)s/"
-        "%(progress.eta)s"
-    )
-    cmd = [
-        "yt-dlp",
-        "--newline",
-        "--no-warnings",
-        "--audio-multistreams",
-        "-f", "bv+mergeall[vcodec=none]",
-        "--sub-langs", "en.*,de.*,fr.*,es.*",
-        "--embed-subs",
-        "--merge-output-format", "mp4",
-        "--progress-template", progress_template,
-        job.stream_url,
-        "-o", str(output_path),
-    ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-    except FileNotFoundError:
-        job.state = "error"
-        job.error = "yt-dlp konnte nicht gestartet werden"
-        job.finished_at = time.time()
-        return
-
-    job.process = proc
-
-    while True:
-        if job.cancelled.is_set():
-            _safe_run_terminate(proc)
-            job.state = "cancelled"
-            job.finished_at = time.time()
-            job.process = None
-            return
-
-        line = proc.stdout.readline() if proc.stdout else ""
-        if not line:
-            break
-        line = line.strip()
-        if not line.startswith("DLPROGRESS:"):
-            continue
-        parts = line[len("DLPROGRESS:"):].split("/")
-        if len(parts) < 4:
-            continue
-        dl, total, speed, eta = parts[0], parts[1], parts[2], parts[3]
-        if dl and total and total not in ("NA", "None"):
-            try:
-                pct = (float(dl) / float(total)) * 100
-                job.percent = min(99.9, pct)
-            except (ValueError, ZeroDivisionError):
-                pass
-        if speed and speed not in ("NA", "None"):
-            try:
-                job.speed = _format_speed(float(speed))
-            except ValueError:
-                pass
-        if eta and eta not in ("NA", "None"):
-            try:
-                job.eta = _format_eta(float(eta))
-            except ValueError:
-                pass
-
-    rc = proc.wait()
-    job.process = None
-
-    if job.cancelled.is_set():
-        job.state = "cancelled"
-    elif rc == 0:
-        job.percent = 100.0
-        job.eta = ""
-        job.state = "done"
-    else:
-        err = ""
-        if proc.stderr:
-            try:
-                err = proc.stderr.read().strip()
-            except Exception:  # noqa: BLE001
-                pass
-        job.state = "error"
-        job.error = err or f"yt-dlp exit code {rc}"
-    job.finished_at = time.time()
+    common = ["yt-dlp", "--audio-multistreams", "-f", "bv+mergeall[vcodec=none]",
+              "--sub-langs", "en.*,de.*,fr.*,es.*", "--embed-subs", "--merge-output-format", "mp4"]
+    # Metadaten fuer gewichteten Gesamtfortschritt der ausgewaehlten Spuren.
+    sizes = {}
+    with tempfile.TemporaryFile() as metadata, tempfile.TemporaryFile() as errors:
+        probe = subprocess.Popen(common + ["--dump-single-json", "--skip-download", job.stream_url],
+                                 stdout=metadata, stderr=errors, start_new_session=True)
+        job.process = probe
+        try:
+            rc = _wait_download(job, probe)
+            if job.cancelled.is_set():
+                return
+            if rc == 0:
+                metadata.seek(0)
+                try:
+                    info = json.load(metadata)
+                    for fmt in info.get("requested_formats") or [info]:
+                        size = fmt.get("filesize") or fmt.get("filesize_approx")
+                        if not size and fmt.get("tbr") and (info.get("duration") or job.total_seconds):
+                            size = fmt["tbr"] * 125 * (info.get("duration") or job.total_seconds)
+                        sizes[str(fmt["format_id"])] = float(size or 0)
+                except (ValueError, KeyError, TypeError):
+                    sizes = {}
+        finally:
+            if probe.poll() is None:
+                _safe_run_terminate(probe)
+    template = "download:DLPROGRESS:%(info.format_id)s/%(progress.downloaded_bytes)s/%(progress.total_bytes)s/%(progress.total_bytes_estimate)s/%(progress.speed)s/%(progress.eta)s"
+    cmd = common + ["--newline", "--progress", "-N", "8", "--fragment-retries", "20",
+                    "--retries", "20", "--abort-on-unavailable-fragments", "--progress-template", template,
+                    "-o", str(output_path), job.stream_url]
+    proc = None
+    downloaded = {}
+    with tempfile.TemporaryFile() as err:
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True,
+                                    bufsize=1, start_new_session=True)
+            job.process = proc
+            for line in _progress_lines(job, proc):
+                if not line.startswith("DLPROGRESS:"):
+                    continue
+                parts = line[len("DLPROGRESS:"):].split("/")
+                if len(parts) != 6:
+                    continue
+                fid, dl, total, estimate, speed, eta = parts
+                def number(v):
+                    try:
+                        return max(0.0, float(v))
+                    except (ValueError, TypeError):
+                        return 0.0
+                rate = number(speed)
+                if rate:
+                    job.speed = _format_speed(rate)
+                if fid in sizes:
+                    sizes[fid] = number(total) or number(estimate) or sizes[fid]
+                    downloaded[fid] = number(dl)
+                if sizes and all(sizes.values()) and fid in sizes:
+                    full = sum(sizes.values())
+                    done = sum(min(v, sizes[k]) for k, v in downloaded.items())
+                    job.percent = min(99.9, 100 * done / full)
+                    if rate:
+                        job.eta = _format_eta(max(0, full - done) / rate)
+                else:
+                    # Keine irrefuehrende Einzelspur-ETA als Gesamt-ETA anzeigen.
+                    job.eta = ""
+            rc = _wait_download(job, proc)
+            if job.cancelled.is_set():
+                return
+            if rc:
+                err.seek(0)
+                raise RuntimeError(err.read().decode(errors="replace").strip() or f"yt-dlp exit code {rc}")
+            job.percent = 100.0
+            job.state = "done"
+        finally:
+            if proc is not None and (proc.poll() is None or job.cancelled.is_set()):
+                _safe_run_terminate(proc)
 
 
 def _enqueue_local_download(
@@ -1184,15 +883,17 @@ class ZattooClient:
             f"https://{DOMAIN}/zapi/watch/recording/{recording_id}",
             data={
                 "with_schedule": "false",
-                "stream_type": "hls7_fairplay",
+                "stream_type": "dash",
                 "https_watch_urls": "true",
                 "sdh_subtitles": "true",
+                "max_drm_lvl": "3",
+                "max_hdcp_type": "Unprotected",
             },
         )
         url = (resp.get("stream") or {}).get("url")
         if not url:
             raise ZattooError("Keine Stream-URL erhalten")
-        return _clean_stream_url(url)
+        return url
 
 
 # --- Thumbnail-Helpers -----------------------------------------------------
@@ -1535,20 +1236,7 @@ class GUIHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
-        # VLC: erst eine VOD-umgeschriebene Playlist als lokale Datei vorbereiten,
-        # damit VLC am Anfang einsetzt statt am Live-Edge. Bei Fehlschlag fällt der
-        # Code auf den normalen URL-Schema/open-a-Fallback unten durch.
-        if target == "vlc":
-            vod_path = _prepare_vod_playlist(self.client, stream)
-            if vod_path is not None:
-                ok_vod, err_vod = _open_with_app("VLC", str(vod_path))
-                if ok_vod:
-                    self._send_json(200, {
-                        "ok": True, "target": "vlc", "via": "vod_file",
-                        "note": "VOD-Playlist lokal vorbereitet — VLC startet am Anfang",
-                    })
-                    return
-
+        # DASH-MPD direkt an VLC bzw. andere externe Player weitergeben.
         if target in self.URL_SCHEMES:
             title = (body.get("title") or "").strip()
             scheme_url = self.URL_SCHEMES[target].format(
